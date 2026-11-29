@@ -18,6 +18,10 @@ WDAY_LIST = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 }.freeze
 # 各クラスは search / download_function_name を実装する
 SEARCHERS = { radiko: RadikoSearcher, radiru: RadiruSearcher, hibiki: HibikiSearcher }.freeze
 
+# 検索テストモード 通知送信間隔（秒）
+# SNS から通知関数が並行して起動されるため、間隔を空けて到着順を揃える
+TEST_NOTIFY_INTERVAL = 1
+
 # 直近の指定曜日の日付を算出
 def prev_date_of_week(week, include_today: true)
   wday = WDAY_LIST.fetch(week)
@@ -38,6 +42,10 @@ def search_mode(event)
   end
 end
 
+def json_block(obj)
+  "```json\n#{JSON.pretty_generate(obj, ascii_only: false)}\n```"
+end
+
 def main(event, context)
   mode = search_mode(event)
   is_today = event.fetch('today', true)
@@ -49,12 +57,24 @@ def main(event, context)
 
   # 検索テストモード: 検索結果を通知して処理終了（ダウンロード実行しない）
   if event.fetch('test', false)
-    return(
-      send_search_notify(
-        description:
-          "Event\n```json\n#{JSON.pretty_generate(event, ascii_only: false)}\n```\n\nResults\n```json\n#{JSON.pretty_generate(programs, ascii_only: false)}\n```"
-      )
-    )
+    event_text = "Event\n#{json_block(event)}"
+
+    case programs.count
+    when 0
+      send_search_notify(description: "#{event_text}\nResults: None")
+    when 1
+      send_search_notify(description: "#{event_text}\nResults (1/1)\n#{json_block(programs.first)}")
+    else
+      programs
+        .each
+        .with_index(1) do |program, idx|
+          result_text = "Results (#{idx}/#{programs.count})\n#{json_block(program)}"
+          sleep(TEST_NOTIFY_INTERVAL) if idx > 1
+          send_search_notify(description: idx == 1 ? "#{event_text}\n#{result_text}" : result_text)
+        end
+    end
+
+    return
   end
 
   if programs.empty?
