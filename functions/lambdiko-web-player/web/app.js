@@ -445,6 +445,16 @@ function bindEvents() {
   }
 }
 
+// 起動時にプレイヤーへ読み込む番組。最後に再生した番組から一覧の順に見て、最初の聴了でない番組。
+// 聴了の番組を読み込むと再生位置が先頭に上書きされて聴了でなくなるため、読み込まない。
+// 該当する番組がなければ null（何も読み込まない）
+function initialEpisode() {
+  const all = sortedEpisodes();
+  const i = all.findIndex((e) => e.key === localStorage.getItem(LAST_KEY));
+  if (i < 0) return null;
+  return all.slice(i).find((e) => !positions.isDone(e.key)) ?? null;
+}
+
 async function main() {
   bindEvents();
   try {
@@ -476,8 +486,8 @@ async function main() {
 
   try {
     await loadEpisodes();
-    const last = episodes.find((e) => e.key === localStorage.getItem(LAST_KEY));
-    if (last) await load(last, { autoplay: false });
+    const initial = initialEpisode();
+    if (initial) await load(initial, { autoplay: false });
   } catch (err) {
     handleError(err);
   }
