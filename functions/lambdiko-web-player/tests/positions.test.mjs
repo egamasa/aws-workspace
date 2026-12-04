@@ -25,12 +25,26 @@ test('位置の保存・進捗・再開位置', () => {
   assert.equal(s.isDone('a'), false);
 });
 
-test('残り 30 秒未満は聴了扱いで先頭から再生', () => {
+test('残り 120 秒未満は聴了扱いで先頭から再生', () => {
   const s = createPositionStore(memoryStorage());
-  s.set('a', 3580, 3600);
+  s.set('a', 3500, 3600);
   assert.equal(s.isDone('a'), true);
   assert.equal(s.progress('a'), 1);
   assert.equal(s.resumeAt('a'), 0);
+});
+
+test('聴了の境界: 残り 119 秒は聴了、残り 120 秒は聴了ではない', () => {
+  const s = createPositionStore(memoryStorage());
+  s.set('done', 3481, 3600);
+  s.set('notDone', 3480, 3600);
+  assert.equal(s.isDone('done'), true);
+  assert.equal(s.isDone('notDone'), false);
+  assert.equal(s.resumeAt('notDone'), 3477);
+});
+
+test('位置情報が無い番組は聴了ではない', () => {
+  const s = createPositionStore(memoryStorage());
+  assert.equal(s.isDone('none'), false);
 });
 
 test('不正な値は保存しない', () => {
