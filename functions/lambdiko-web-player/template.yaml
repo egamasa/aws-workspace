@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
-  Lambdiko Web Player - Lambdiko で S3 に保存した録音ファイルを再生する個人用 Web プレイヤー
+  Lambdiko Web Player - Lambdiko で S3 に保存した録音ファイルを再生する Web プレイヤー
 
 Parameters:
   AudioBucketName:
@@ -114,8 +114,8 @@ Resources:
       CorsConfiguration:
         AllowOrigins:
           - !Sub 'https://${Distribution.DomainName}'
-        AllowMethods: [GET]
-        AllowHeaders: [authorization]
+        AllowMethods: [GET, PUT]
+        AllowHeaders: [authorization, content-type]
         MaxAge: 3600
       DefaultRouteSettings:
         ThrottlingBurstLimit: 20
@@ -135,6 +135,7 @@ Resources:
         Variables:
           BUCKET_NAME: !Ref AudioBucketName
           URL_EXPIRES_IN: !Ref UrlExpiresIn
+          TABLE_NAME: !Ref PositionsTable
       Policies:
         - Statement:
             - Effect: Allow
@@ -143,6 +144,9 @@ Resources:
             - Effect: Allow
               Action: s3:GetObject
               Resource: !Sub 'arn:${AWS::Partition}:s3:::${AudioBucketName}/*'
+            - Effect: Allow
+              Action: [dynamodb:Query, dynamodb:PutItem]
+              Resource: !GetAtt PositionsTable.Arn
       Events:
         ListEpisodes:
           Type: HttpApi
@@ -156,12 +160,53 @@ Resources:
             ApiId: !Ref HttpApi
             Method: GET
             Path: /episodes/url
+        ListPositions:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: /positions
+        PutPosition:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: PUT
+            Path: /positions
 
   ApiLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
       LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-api'
       RetentionInDays: !Ref LogRetentionInDays
+
+  # ------------------------------------------------------------
+  # 再生位置（DynamoDB）
+  # 無料枠に収めるため、プロビジョニングモードの最小容量（1/1）にする。
+  # オンデマンドモード・Auto Scaling・Standard-IA・PITR・Streams・GSI は無料枠の対象外か別の容量を使うため使わない
+  # ------------------------------------------------------------
+  PositionsTable:
+    Type: AWS::DynamoDB::Table
+    # 再生位置は失っても困らないため、スタックの削除・置き換えでテーブルも消す
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TableName: !Sub '${AWS::StackName}-positions'
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: 1
+        WriteCapacityUnits: 1
+      TableClass: STANDARD
+      AttributeDefinitions:
+        - { AttributeName: userId, AttributeType: S }
+        - { AttributeName: episodeKey, AttributeType: S }
+      KeySchema:
+        - { AttributeName: userId, KeyType: HASH }
+        - { AttributeName: episodeKey, KeyType: RANGE }
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: false
 
   # ------------------------------------------------------------
   # 静的サイト（S3 + CloudFront）
