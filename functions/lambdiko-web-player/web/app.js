@@ -16,6 +16,7 @@ const auth = createAuth({
 const LAST_KEY = 'lwp:last';
 const RATE_KEY = 'lwp:rate';
 const ORDER_KEY = 'lwp:order';
+const AUTO_NEXT_KEY = 'lwp:autonext';
 const SAVE_INTERVAL_MS = 5000;
 // 残りがこの秒数を切ったら、次の番組を standby に先読みする
 const PRELOAD_BEFORE_END_SEC = 120;
@@ -325,7 +326,7 @@ function clearStandby() {
 
 // 再生中（音が出ていてバックグラウンドでも通信できるうち）に、次の番組を standby に読み込んでおく
 async function preloadNext() {
-  if (preloading || !audio.duration || audio.duration - audio.currentTime > PRELOAD_BEFORE_END_SEC) return;
+  if (!$('auto-next').checked || preloading || !audio.duration || audio.duration - audio.currentTime > PRELOAD_BEFORE_END_SEC) return;
   const next = adjacentEpisode(1);
   if (!next) return;
   if (preloaded?.key === next.key) {
@@ -396,6 +397,12 @@ function bindEvents() {
   $('back').addEventListener('click', () => skip(-15));
   $('fwd').addEventListener('click', () => skip(30));
 
+  // 連続再生（未設定なら ON）
+  $('auto-next').checked = localStorage.getItem(AUTO_NEXT_KEY) !== '0';
+  $('auto-next').addEventListener('change', () => {
+    localStorage.setItem(AUTO_NEXT_KEY, $('auto-next').checked ? '1' : '0');
+  });
+
   $('rate').value = localStorage.getItem(RATE_KEY) || '1';
   $('rate').addEventListener('change', () => {
     audio.playbackRate = Number($('rate').value);
@@ -418,7 +425,7 @@ function bindEvents() {
     on('ended', () => {
       wantPlaying = false;
       savePosition();
-      playAdjacent(1);
+      if ($('auto-next').checked) playAdjacent(1);
     });
     on('playing', () => (recoverCount = 0));
     on('error', () => recover());
