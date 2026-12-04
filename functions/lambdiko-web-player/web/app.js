@@ -291,12 +291,13 @@ function skip(sec) {
 // 一覧の表示順で隣の番組へ移る（offset: 1 で一覧の下、-1 で上）。
 // 再生中の番組が絞り込みで一覧から外れていても（聴き終えて非表示になった場合など）、
 // 全件の並びでの位置から、一覧に表示されている隣の番組を探す。
+// 「聴き終えたものを隠す」の設定にかかわらず聴了の番組は飛ばす（聴了の番組は一覧から選んだときだけ再生する）。
 function adjacentEpisode(offset) {
   if (!current) return null;
   const all = sortedEpisodes();
   const shown = new Set(visibleEpisodes().map((e) => e.key));
   for (let i = all.findIndex((e) => e.key === current.key) + offset; i >= 0 && i < all.length; i += offset) {
-    if (shown.has(all[i].key)) return all[i];
+    if (shown.has(all[i].key) && !positions.isDone(all[i].key)) return all[i];
   }
   return null;
 }
