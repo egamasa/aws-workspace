@@ -16,6 +16,7 @@ const auth = createAuth({
 const LAST_KEY = 'lwp:last';
 const RATE_KEY = 'lwp:rate';
 const ORDER_KEY = 'lwp:order';
+const AUTO_NEXT_KEY = 'lwp:autonext';
 const SAVE_INTERVAL_MS = 5000;
 // 残りがこの秒数を切ったら、次の番組を standby に先読みする
 const PRELOAD_BEFORE_END_SEC = 120;
@@ -291,12 +292,13 @@ function skip(sec) {
 // 一覧の表示順で隣の番組へ移る（offset: 1 で一覧の下、-1 で上）。
 // 再生中の番組が絞り込みで一覧から外れていても（聴き終えて非表示になった場合など）、
 // 全件の並びでの位置から、一覧に表示されている隣の番組を探す。
+// 「聴き終えたものを隠す」の設定にかかわらず聴了の番組は飛ばす（聴了の番組は一覧から選んだときだけ再生する）。
 function adjacentEpisode(offset) {
   if (!current) return null;
   const all = sortedEpisodes();
   const shown = new Set(visibleEpisodes().map((e) => e.key));
   for (let i = all.findIndex((e) => e.key === current.key) + offset; i >= 0 && i < all.length; i += offset) {
-    if (shown.has(all[i].key)) return all[i];
+    if (shown.has(all[i].key) && !positions.isDone(all[i].key)) return all[i];
   }
   return null;
 }
@@ -324,7 +326,7 @@ function clearStandby() {
 
 // 再生中（音が出ていてバックグラウンドでも通信できるうち）に、次の番組を standby に読み込んでおく
 async function preloadNext() {
-  if (preloading || !audio.duration || audio.duration - audio.currentTime > PRELOAD_BEFORE_END_SEC) return;
+  if (!$('auto-next').checked || preloading || !audio.duration || audio.duration - audio.currentTime > PRELOAD_BEFORE_END_SEC) return;
   const next = adjacentEpisode(1);
   if (!next) return;
   if (preloaded?.key === next.key) {
@@ -395,6 +397,12 @@ function bindEvents() {
   $('back').addEventListener('click', () => skip(-15));
   $('fwd').addEventListener('click', () => skip(30));
 
+  // 連続再生（未設定なら ON）
+  $('auto-next').checked = localStorage.getItem(AUTO_NEXT_KEY) !== '0';
+  $('auto-next').addEventListener('change', () => {
+    localStorage.setItem(AUTO_NEXT_KEY, $('auto-next').checked ? '1' : '0');
+  });
+
   $('rate').value = localStorage.getItem(RATE_KEY) || '1';
   $('rate').addEventListener('change', () => {
     audio.playbackRate = Number($('rate').value);
@@ -417,7 +425,7 @@ function bindEvents() {
     on('ended', () => {
       wantPlaying = false;
       savePosition();
-      playAdjacent(1);
+      if ($('auto-next').checked) playAdjacent(1);
     });
     on('playing', () => (recoverCount = 0));
     on('error', () => recover());
@@ -435,6 +443,16 @@ function bindEvents() {
     navigator.mediaSession.setActionHandler('previoustrack', () => playAdjacent(-1));
     navigator.mediaSession.setActionHandler('nexttrack', () => playAdjacent(1));
   }
+}
+
+// 起動時にプレイヤーへ読み込む番組。最後に再生した番組から一覧の順に見て、最初の聴了でない番組。
+// 聴了の番組を読み込むと再生位置が先頭に上書きされて聴了でなくなるため、読み込まない。
+// 該当する番組がなければ null（何も読み込まない）
+function initialEpisode() {
+  const all = sortedEpisodes();
+  const i = all.findIndex((e) => e.key === localStorage.getItem(LAST_KEY));
+  if (i < 0) return null;
+  return all.slice(i).find((e) => !positions.isDone(e.key)) ?? null;
 }
 
 async function main() {
@@ -468,8 +486,8 @@ async function main() {
 
   try {
     await loadEpisodes();
-    const last = episodes.find((e) => e.key === localStorage.getItem(LAST_KEY));
-    if (last) await load(last, { autoplay: false });
+    const initial = initialEpisode();
+    if (initial) await load(initial, { autoplay: false });
   } catch (err) {
     handleError(err);
   }

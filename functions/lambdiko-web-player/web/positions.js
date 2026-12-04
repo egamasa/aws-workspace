@@ -3,7 +3,7 @@
 
 const PREFIX = 'lwp:pos:';
 // 残りがこの秒数未満なら「聴き終えた」とみなす
-const DONE_MARGIN = 30;
+const DONE_MARGIN = 120;
 // 一覧から消えたキーの位置情報を残す期間
 const RETENTION_MS = 180 * 24 * 60 * 60 * 1000;
 
