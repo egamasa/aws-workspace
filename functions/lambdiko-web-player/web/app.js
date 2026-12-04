@@ -1,6 +1,6 @@
 import config from './config.js';
 import { createAuth } from './auth.js';
-import { createPositionStore } from './positions.js';
+import { createPositionStore, createPositionSync } from './positions.js';
 
 const $ = (id) => document.getElementById(id);
 // <audio> を 2 つ交互に使う。audio が再生中（画面に表示する方）、standby は次の番組の先読み用
@@ -17,7 +17,10 @@ const LAST_KEY = 'lwp:last';
 const RATE_KEY = 'lwp:rate';
 const ORDER_KEY = 'lwp:order';
 const AUTO_NEXT_KEY = 'lwp:autonext';
+// 再生中に localStorage へ保存する間隔
 const SAVE_INTERVAL_MS = 5000;
+// 再生中にサーバーへ送る間隔（DynamoDB の書き込み容量 1 WCU に収める）
+const UPLOAD_INTERVAL_MS = 30 * 1000;
 // 残りがこの秒数を切ったら、次の番組を standby に先読みする
 const PRELOAD_BEFORE_END_SEC = 120;
 // 先読みした番組を使う期間（署名付き URL の有効期限より十分短くする）
@@ -31,6 +34,10 @@ let episodes = [];
 let current = null; // 再生中のエピソード
 let loading = false; // src 差し替え中は位置を保存しない
 let lastSavedAt = 0;
+let lastUploadAt = 0;
+// 番組を読み込んだときの位置。そこから動いていなければ保存しない
+// （再生していない番組の古い位置で、他の端末が保存した新しい位置を上書きしないため）
+let resumedFrom = null;
 let recoverCount = 0;
 let wantPlaying = false; // ユーザーが再生中のつもりか（エラーによる停止では false にしない）
 let loadSeq = 0; // load() の世代。新しい番組を選ぶたびに進め、古い読み込みの結果を捨てるのに使う
@@ -53,15 +60,27 @@ class MediaLoadError extends Error {
 // ------------------------------------------------------------
 class AuthRequired extends Error {}
 
-async function api(path) {
+class ApiError extends Error {
+  constructor(status) {
+    super(`API error: ${status}`);
+    this.status = status;
+  }
+}
+
+async function api(path, { method = 'GET', body, keepalive = false } = {}) {
   for (const forceRefresh of [false, true]) {
     const token = await auth.getAccessToken({ forceRefresh });
     if (!token) break;
+    const headers = { authorization: `Bearer ${token}` };
+    if (body !== undefined) headers['content-type'] = 'application/json';
     const res = await fetch(`${config.apiUrl}${path}`, {
-      headers: { authorization: `Bearer ${token}` },
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      keepalive,
     });
     if (res.status === 401) continue;
-    if (!res.ok) throw new Error(`API error: ${res.status}`);
+    if (!res.ok) throw new ApiError(res.status);
     return res.json();
   }
   throw new AuthRequired();
@@ -69,6 +88,36 @@ async function api(path) {
 
 const fetchEpisodeUrl = async (key) =>
   (await api(`/episodes/url?key=${encodeURIComponent(key)}`)).url;
+
+const sync = createPositionSync({
+  store: positions,
+  send: async (p, { keepalive }) => {
+    try {
+      await api('/positions', { method: 'PUT', body: p, keepalive });
+    } catch (err) {
+      // 受け付けられない値（400）は送り直しても通らないので、送ったものとして扱う
+      if (err instanceof ApiError && err.status === 400) console.warn(err);
+      else throw err;
+    }
+  },
+});
+
+// サーバーの再生位置を取り込み、ローカルの値が変わったキーを返す。
+// 取得に失敗してもローカルの値で動くので、エラーは表示しない
+async function pullPositions() {
+  try {
+    return positions.merge((await api('/positions')).positions);
+  } catch (err) {
+    console.warn(err);
+    return [];
+  }
+}
+
+// 未送信の再生位置をサーバーへ送る（失敗したものは次の機会に送り直す）
+function uploadPositions({ keepalive = false } = {}) {
+  lastUploadAt = Date.now();
+  sync.flush({ keepalive });
+}
 
 // ------------------------------------------------------------
 // 一覧
@@ -134,11 +183,20 @@ function refreshItem(key) {
   btn.classList.toggle('done', positions.isDone(key));
 }
 
+// 一覧と再生位置を取得する。起動時と ↻ で呼ぶ
 async function loadEpisodes() {
   $('status').textContent = '読み込み中…';
-  episodes = (await api('/episodes')).episodes;
+  const [list, changed] = await Promise.all([api('/episodes'), pullPositions()]);
+  episodes = list.episodes;
   positions.prune(episodes.map((e) => e.key));
+  // 一時停止中の番組の位置が他の端末で進んでいたら、プレイヤーにも反映する
+  if (current && changed.includes(current.key) && audio.paused && !loading && audio.duration) {
+    resumedFrom = positions.resumeAt(current.key);
+    audio.currentTime = resumedFrom;
+  }
   render();
+  // 前回までに送れなかった分を送る
+  uploadPositions();
 }
 
 // ------------------------------------------------------------
@@ -148,7 +206,7 @@ async function load(ep, { autoplay }) {
   loadSeq++;
   audio.pause();
   wantPlaying = false;
-  savePosition();
+  savePosition({ upload: true });
   current = ep;
   recoverCount = 0;
   localStorage.setItem(LAST_KEY, ep.key);
@@ -171,6 +229,7 @@ async function load(ep, { autoplay }) {
 
   const seq = loadSeq;
   const startAt = positions.resumeAt(ep.key);
+  resumedFrom = startAt;
 
   // 次の番組を standby に先読みしてあれば、通信を待たずに切り替えて再生する。
   // Android の Chrome は画面オフで音が止まると通信できなくなるため、
@@ -263,11 +322,18 @@ function waitForMetadata(el, seq, startAt) {
 
 const play = (ep) => load(ep, { autoplay: true }).catch(handleError);
 
-function savePosition() {
-  if (!current || loading || !audio.duration) return;
-  positions.set(current.key, audio.currentTime, audio.duration);
-  lastSavedAt = Date.now();
-  refreshItem(current.key);
+// 再生位置を localStorage に保存し、サーバーへの送信を予約する。
+// サーバーへは UPLOAD_INTERVAL_MS ごとか、upload: true のときに送る
+function savePosition({ upload = false, keepalive = false } = {}) {
+  const moved = resumedFrom === null || Math.abs(audio.currentTime - resumedFrom) >= 1;
+  if (current && !loading && audio.duration && moved) {
+    resumedFrom = null;
+    positions.set(current.key, audio.currentTime, audio.duration);
+    sync.queue(current.key);
+    lastSavedAt = Date.now();
+    refreshItem(current.key);
+  }
+  if (upload || Date.now() - lastUploadAt >= UPLOAD_INTERVAL_MS) uploadPositions({ keepalive });
 }
 
 // 署名付き URL の期限切れなどで読み込みに失敗したら、URL を取り直して同じ位置から再開する
@@ -420,19 +486,20 @@ function bindEvents() {
     on('play', () => (wantPlaying = true));
     on('pause', () => {
       if (!audio.error && !loading) wantPlaying = false;
-      savePosition();
+      savePosition({ upload: true });
     });
     on('ended', () => {
       wantPlaying = false;
-      savePosition();
+      savePosition({ upload: true });
       if ($('auto-next').checked) playAdjacent(1);
     });
     on('playing', () => (recoverCount = 0));
     on('error', () => recover());
   }
-  addEventListener('pagehide', savePosition);
+  // ページを閉じても送信が続くよう keepalive を付ける
+  addEventListener('pagehide', () => savePosition({ upload: true, keepalive: true }));
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') savePosition();
+    if (document.visibilityState === 'hidden') savePosition({ upload: true, keepalive: true });
     // バックグラウンドで読み込みに失敗したまま止まっていたら、画面に戻ったときにやり直す
     else if (current && audio.error && wantPlaying && !loading) play(current);
   });
@@ -485,6 +552,7 @@ async function main() {
   $('logout').hidden = false;
 
   try {
+    // 他の端末で聴了にした番組を読み込まないよう、サーバーの再生位置を取り込んでから決める
     await loadEpisodes();
     const initial = initialEpisode();
     if (initial) await load(initial, { autoplay: false });
